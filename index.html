@@ -2352,6 +2352,17 @@ function socAtVoltageCut(cutV, Idis) {
   return socForCellOcv(ocvBus / 8);
 }
 
+// The inverter has no link to the BMS: its "SOC" is just the loaded battery voltage on a straight line. From its own
+// records (12.11–29.12): 26.5 V = 100%, 26.0 = 85%, 25.5 = 71%, 24.6 = 45%. So its SOC limits are voltage limits too
+// (15% ≈ 23.6 V) and have nothing to do with the BMS percentage. The higher of the two voltages acts first.
+const invSocToV = soc => 26.5 - (100 - soc) / 28.9;
+const ETA_MIN_SOC = 5;    // BMS counters are not exact near empty: don't promise the last 5%
+function etaCutV(P, gridOn) {
+  return gridOn ? Math.max(P.gridV, invSocToV(P.gridSoc)) : Math.max(P.offV, invSocToV(P.offSoc));
+}
+// BMS SOC (%) at which the inverter really stops at this current
+function etaFloorSoc(P, I, gridOn) { return Math.max(ETA_MIN_SOC, socAtVoltageCut(etaCutV(P, gridOn), I)); }
+
 // Loads jump around (kettle, fridge compressor): average the bus current over ~3 min.
 // Reset on charge <-> discharge flip so the estimate reacts at once.
 function etaSmooth(I) {
@@ -2404,16 +2415,11 @@ function computeSystemEta(strings, I, V) {
 
   // ---- Discharging ----
   if (Iavg < -0.3) {
-    const socFloor = gridOn ? P.gridSoc : P.offSoc;
-    const cutV = gridOn ? P.gridV : P.offV;
-    const vFloor = socAtVoltageCut(cutV, Iavg);
-    const byVoltage = vFloor > socFloor + 0.5;
-    const floor = Math.max(socFloor, vFloor);
+    const cutV = etaCutV(P, gridOn);
+    const floor = etaFloorSoc(P, Iavg, gridOn);
     const usable = strings.reduce((a, x) => a + Math.max(0, x.remMin - floor / 100 * x.nom), 0);
     const hrs = usable / Math.abs(Iavg);
-    const sub = `при ~${Math.round(Math.abs(Iavg) * Vb)} W (середнє за ~15 с) • ` + (byVoltage
-      ? `до ~${Math.round(floor)}%: під навантаженням напруга впаде до ${cutV} V раніше, ніж заряд до ${socFloor}%`
-      : `до ${socFloor}% заряду (поріг ${src})`);
+    const sub = `при ~${Math.round(Math.abs(Iavg) * Vb)} W (середнє за ~15 с) • до ~${Math.round(floor)}% заряду: відсічка ${cutV.toFixed(1)} V (${src})`;
     return {
       cls: 'discharging',
       label: gridOn ? '⏱ До переходу на мережу:' : '⏱ До відключення інвертора:',
@@ -2450,7 +2456,7 @@ function computeSystemEta(strings, I, V) {
     const loadW = gridOn ? homeW : Math.max(d.loadW || 0, (d.loadVA || 0) * 0.7);
     // ETA_HOME_W is battery-side power (what the site showed during outages), so no inverter losses on top
     const drawW = gridOn ? loadW : loadW / 0.92 + 40;   // measured output load: add efficiency + ~40 W own consumption
-    const floorIdle = Math.max(P.offSoc, socAtVoltageCut(P.offV, drawW / Vb));
+    const floorIdle = etaFloorSoc(P, drawW / Vb, false);
     const usable = strings.reduce((a, x) => a + Math.max(0, x.remMin - floorIdle / 100 * x.nom), 0);
     const hrs = (usable * Vb) / drawW;
     return {
@@ -2460,8 +2466,9 @@ function computeSystemEta(strings, I, V) {
       sub: (gridOn ? (learned ? `при середньому розряді ${homeW} W (за відключеннями тижня)` : `при типовому розряді ${homeW} W з батареї`) : `навантаження ~${Math.round(loadW)} W + втрати інвертора`) + ` • до ${Math.round(floorIdle)}% заряду`
     };
   }
-  const hrs300 = (Math.max(0, remAll - P.offSoc / 100 * nomAll) * Vb) / 300;
-  return { cls: '', label: '⏱ Резерв:', value: `~${formatHoursMinutes(hrs300)}`, sub: `оцінка при 300 W • до ${P.offSoc}% заряду` };
+  const floor300 = etaFloorSoc(P, 300 / Vb, false);
+  const hrs300 = (Math.max(0, remAll - floor300 / 100 * nomAll) * Vb) / 300;
+  return { cls: '', label: '⏱ Резерв:', value: `~${formatHoursMinutes(hrs300)}`, sub: `оцінка при 300 W • до ${Math.round(floor300)}% заряду` };
 }
 
 // ---- Is string B (Humsienk pair) actually wired in parallel to the inverter bus? ----
@@ -2661,7 +2668,7 @@ function renderTopology(list) {
   const totalRemAh = remAhA + remAhB;
   const totalNomAh = (vSandi || vSjy ? 100 : 0) + (stringBUse ? 100 : 0) || 100;
   const totalKwh = totalRemAh > 0 ? (totalRemAh * 25.6 / 1000) : 2.56;
-  const cutSoc = etaParams().offSoc;
+  const cutSoc = Math.round(etaFloorSoc(etaParams(), Math.min(0, totalCurrent || 0), false));
   const usableKwh = Math.max(0, (totalRemAh > 0 ? totalRemAh : 100) - cutSoc / 100 * totalNomAh) * 25.6 / 1000;
 
   // System-wide remaining time (see computeSystemEta)
