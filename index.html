@@ -1185,6 +1185,17 @@
     .hx-sub { font-size:11px; font-weight:800; color:#cbd5e1; margin:10px 0 2px; }
     .hx-input { flex:1; min-width:0; background:var(--card-inner); border:1px solid var(--border); border-radius:10px; color:#e2e8f0; padding:8px 10px; font-size:12px; }
     .inv-more { margin-top:12px; }
+    .ctl-row { display:flex; align-items:center; gap:8px; padding:9px 0; border-bottom:1px solid var(--border); }
+    .ctl-row:last-of-type { border-bottom:0; }
+    .ctl-name { flex:1; min-width:0; font-size:12.5px; font-weight:700; color:#e2e8f0; }
+    .ctl-name small { display:block; font-size:10.5px; font-weight:600; color:var(--muted); margin-top:2px; }
+    .ctl-row button { width:40px; height:40px; border-radius:12px; border:1px solid var(--border); background:rgba(96,165,250,.12); color:#93c5fd; font-size:20px; font-weight:700; }
+    .ctl-row button:disabled, .ctl-save:disabled { opacity:.35; }
+    .ctl-val { min-width:62px; text-align:center; font-size:16px; font-weight:800; color:#f1f5f9; font-variant-numeric:tabular-nums; }
+    .ctl-val.dirty { color:#fbbf24; }
+    .ctl-save { width:100%; margin:8px 0 6px; padding:12px; border:0; border-radius:12px; background:#2dd4bf; color:#04201d; font-size:14px; font-weight:800; }
+    .ctl-msg { font-size:11.5px; line-height:1.4; color:#cbd5e1; padding:2px 0 8px; }
+    .ctl-msg.ok { color:#34d399; } .ctl-msg.bad { color:#fb7185; }
     .inv-more summary { list-style:none; cursor:pointer; font-size:11px; font-weight:700; color:var(--muted); text-align:center; padding:4px; }
     .inv-more summary::-webkit-details-marker { display:none; }
     .inv-more[open] summary { color:#e2e8f0; }
@@ -2708,6 +2719,7 @@ function renderTopology(list) {
         <span class="inv-eta-val">${sysEtaValue}</span>
       </div>
 
+      ${invCtlHtml()}
       ${invMoreHtml}
     </div>
 
@@ -2746,7 +2758,7 @@ function updateTopHighlights(list) {
   renderTopology(list);
 }
 
-// ===== Inverter: Sandisolar 24V via SmartESS / Dessmonitor cloud (read-only) =====
+// ===== Inverter: Sandisolar 24V via SmartESS / Dessmonitor cloud (writes: only the two limits in INV_CTL) =====
 const INV_KEY = 'bms_studio_inverter_v1';
 const INV_BASE = 'https://web.dessmonitor.com/public/';
 const INV_COMPANY = 'bnrl_frRFjEz8Mkn';
@@ -2867,6 +2879,7 @@ const INV_TITLE_SETTINGS = {
   bat_mains_mode_lithium_soc_protection_point: ['low dc protection soc in ac mode', 'low dc protection soc in mains mode'],
   bat_low_voltage_battery_protection_point: ['off-grid mode battery low voltage protection point', 'low dc protection voltage in off-grid mode'],
   bat_low_voltage_point_of_battery_in_mains_mode: ['mains mode battery low voltage protection point', 'low dc protection voltage in mains mode'],
+  bat_op1_low_voltage_protection_point: ['off-grid mode op1 battery low voltage protection point'],
 };
 const INV_TITLE_UA = {
   'operating mode': 'Режим роботи', 'grid voltage': 'Напруга мережі', 'grid frequency': 'Частота мережі',
@@ -2950,6 +2963,7 @@ async function invPoll(force = false) {
       const t = titles.find(x => x in p);
       if (t && p[t] !== '' && p[t] != null) st[id] = String(p[t]);
     }
+    invCtlKeepFresh(st, inv.data.ts);
     if (Object.keys(st).length >= 5) { inv.settings = st; inv.lastSettings = Date.now(); }
     else if (force || Date.now() - inv.lastSettings > 3600000) await invReadSettings();
     invApplyLive();
@@ -3137,6 +3151,128 @@ function renderInverterBlock(bmsBusV, reserveItem = '') {
     </details>`;
   return flow + line;
 }
+
+// ===== Inverter controls: charge current and off-grid cut-off, set by hand before/after an outage =====
+// Each knob writes two inverter settings that must agree. Field ids depend on the cloud profile (devcode),
+// so they are looked up by name. After a write the value is read back from the inverter.
+const INV_CTL = {
+  chg: { label: 'Струм заряду', unit: 'A', min: 10, max: 100, step: 10, dec: 0,
+         sids: ['bat_maximum_charging_current', 'bat_ac_maximum_charging_current'],
+         names: ['maximum charging current', 'maximum mains charging current'],
+         warn: v => v > 60 ? '⚡ Під час заряду інвертор братиме з мережі до 3 кВт. Бойлер на цей час краще вимкнути.' : '' },
+  cut: { label: 'Відсічка без мережі', unit: 'V', min: 23, max: 25, step: 0.5, dec: 1,
+         sids: ['bat_low_voltage_battery_protection_point', 'bat_op1_low_voltage_protection_point'],
+         names: ['off-grid mode battery low voltage protection point', 'off-grid mode op1 battery low voltage protection point'],
+         warn: v => v < 24 ? '⚠️ Нижче 24 V заряду майже не лишається, а BMS може вимкнути батарею раніше за інвертор.' : '' },
+};
+const invCtl = { open: false, want: {}, busy: false, msg: '', cls: '', done: {}, ids: null, idsFor: null };
+
+function invCtlCur(k) {                                    // the lower of the two limits is the one that acts
+  const v = INV_CTL[k].sids.map(id => invNum(inv.settings && inv.settings[id])).filter(x => x !== null);
+  return v.length ? Math.min(...v) : null;
+}
+function invCtlDirty(k) { return invCtl.want[k] !== undefined && invCtl.want[k] !== invCtlCur(k); }
+function invCtlStep(k, dir) {
+  const c = INV_CTL[k], cur = invCtl.want[k] !== undefined ? invCtl.want[k] : invCtlCur(k);
+  if (cur === null || invCtl.busy) return;
+  const v = Math.min(c.max, Math.max(c.min, cur + dir * c.step));
+  invCtl.want[k] = Number(v.toFixed(c.dec));
+  invCtl.msg = '';
+  renderCards();
+}
+// A cloud record made before our write still carries the old setting: keep the confirmed one.
+function invCtlKeepFresh(st, ts) {
+  for (const [id, d] of Object.entries(invCtl.done)) {
+    if (ts < d.at + 60000) st[id] = d.v; else delete invCtl.done[id];
+  }
+}
+function invCtlCall(act) {                                 // the cloud waits for the inverter: up to ~40 s
+  return Promise.race([invCall(act + invDevQuery()),
+    new Promise((_, no) => setTimeout(() => no(new Error('інвертор не відповів вчасно')), 45000))]);
+}
+async function invCtlIds(names) {
+  if (!invCtl.ids || invCtl.idsFor !== inv.cfg.dev.devcode) {
+    const d = await invCtlCall('&action=queryDeviceCtrlField');
+    invCtl.ids = {};
+    for (const f of (d && d.field) || []) invCtl.ids[invKey(f.name)] = f.id;
+    invCtl.idsFor = inv.cfg.dev.devcode;
+  }
+  return names.map(n => {
+    if (!invCtl.ids[n]) throw new Error('хмара не знає налаштування «' + n + '»');
+    return invCtl.ids[n];
+  });
+}
+// true = read back and equal; false = accepted, but could not be read back; throws if the inverter kept another value
+async function invCtlWrite(id, val) {
+  let err = null, seen = null;
+  for (let n = 0; n < 2; n++) {
+    let ack = false;
+    try { await invCtlCall(`&action=ctrlDevice&id=${id}&val=${val}`); ack = true; } catch (e) { err = e; }
+    for (let r = 0; r < 2; r++) {                          // a lost reply doesn't mean a lost write: look
+      try {
+        seen = invNum((await invCtlCall(`&action=queryDeviceCtrlValue&id=${id}`)).val);
+        if (seen !== null) break;
+      } catch (e) {}
+    }
+    if (seen !== null && Math.abs(seen - Number(val)) < 0.05) return true;
+    if (seen === null && ack) return false;
+  }
+  throw new Error(seen !== null ? `інвертор залишив ${seen}` : (err ? err.message : 'немає відповіді'));
+}
+async function invCtlSave() {
+  if (invCtl.busy) return;
+  const todo = Object.keys(INV_CTL).filter(invCtlDirty);
+  if (!todo.length) return;
+  invCtl.busy = true; invCtl.cls = '';
+  invCtl.msg = 'Записую в інвертор… до 2 хв, не закривайте сторінку';
+  renderCards();
+  const ok = [], bad = [];
+  let unread = false;
+  for (const k of todo) {
+    const c = INV_CTL[k], val = invCtl.want[k].toFixed(c.dec), up = invCtl.want[k] > invCtlCur(k);
+    try {
+      const pairs = (await invCtlIds(c.names)).map((id, i) => [id, c.sids[i]]);
+      // chg: total limit stays >= mains limit; cut: OP1 threshold stays >= the main one
+      if ((k === 'chg') !== up) pairs.reverse();
+      for (const [id, sid] of pairs) {
+        if (!await invCtlWrite(id, val)) unread = true;
+        invCtl.done[sid] = { v: val, at: Date.now() };
+        if (inv.settings) inv.settings[sid] = val;
+      }
+      delete invCtl.want[k];
+      ok.push(`${c.label.toLowerCase()} ${val} ${c.unit}`);
+    } catch (e) { bad.push(`${c.label}: ${e.message || e}`); }
+  }
+  invCtl.busy = false;
+  invCtl.cls = bad.length ? 'bad' : 'ok';
+  invCtl.msg = [ok.length ? `✅ Записано: ${ok.join(', ')}${unread ? ' (прийнято, але перечитати не вдалося)' : ''}` : '',
+                bad.length ? `❌ Не записано. ${bad.join('; ')}` : ''].filter(Boolean).join('. ');
+  renderCards();
+}
+function invCtlHtml() {
+  if (!inv.cfg || !inv.cfg.dev || !inv.settings) return '';
+  const show = (k, v) => v === null ? '—' : `${v.toFixed(INV_CTL[k].dec)} ${INV_CTL[k].unit}`;
+  const rows = Object.entries(INV_CTL).map(([k, c]) => {
+    const cur = invCtlCur(k), v = invCtl.want[k] !== undefined ? invCtl.want[k] : cur;
+    const off = invCtl.busy || cur === null;
+    return `<div class="ctl-row">
+        <div class="ctl-name">${c.label}<small>зараз ${show(k, cur)}</small></div>
+        <button ${off || v <= c.min ? 'disabled' : ''} onclick="invCtlStep('${k}',-1)">−</button>
+        <div class="ctl-val ${invCtlDirty(k) ? 'dirty' : ''}">${show(k, v)}</div>
+        <button ${off || v >= c.max ? 'disabled' : ''} onclick="invCtlStep('${k}',1)">+</button>
+      </div>${v !== null && c.warn(v) ? `<div class="inv-note">${c.warn(v)}</div>` : ''}`;
+  }).join('');
+  const dirty = Object.keys(INV_CTL).some(invCtlDirty);
+  return `
+    <details class="inv-more" ${invCtl.open ? 'open' : ''}>
+      <summary onclick="invCtl.open=!this.parentElement.open">⚙️ Під відключення: заряд ${show('chg', invCtlCur('chg'))} • відсічка ${show('cut', invCtlCur('cut'))} ▾</summary>
+      <div class="inv-kv">${rows}
+        ${dirty || invCtl.busy ? `<button class="ctl-save" ${invCtl.busy ? 'disabled' : ''} onclick="invCtlSave()">${invCtl.busy ? 'Записую…' : 'Записати в інвертор'}</button>` : ''}
+        ${invCtl.msg ? `<div class="ctl-msg ${invCtl.cls}">${invCtl.msg}</div>` : ''}
+      </div>
+    </details>`;
+}
+
 let invMoreOpen = false;
 let invMoreHtml = '';
 
