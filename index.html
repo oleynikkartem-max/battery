@@ -2228,16 +2228,20 @@ function formatEta(d, shortMode = false) {
   const rem = getEffectiveRemAh(d);
   if (rem <= 0 && d.soc === undefined) return 'Очікування даних';
 
+  // All four batteries stop together (inverter cut-off, or the end of the charge), so a card shows the system
+  // estimate. Its own counter is only the fallback: it reaches 0% hours too early and ignores the falling current.
+  const sys = etaState.h !== null && Date.now() - etaState.hAt < 30000 && etaState.hDir === Math.sign(cur) ? etaState.h : null;
   if (cur < -0.08) {
-    const hrs = rem / Math.abs(cur);
-    return (shortMode ? '⏱ ~' : '⏱ Залишилось ~') + formatHoursMinutes(hrs);
+    return (shortMode ? '⏱ ~' : '⏱ Залишилось ~') + formatHoursMinutes(sys !== null ? sys : rem / Math.abs(cur));
   }
   if (cur > 0.08) {
     const soc = (d.soc !== undefined && d.soc !== null) ? d.soc : null;
     let need = nom - rem;
     if (need <= 0 && soc !== null) need = (100 - soc) / 100 * nom;   // Ah counter ran past nominal: trust SOC
-    if (need <= 0 || (soc !== null && soc >= 95)) return shortMode ? '⚡ дозаряд' : '⚡ Дозаряд (кінець заряду)';
-    return (shortMode ? '⚡ ~' : '⚡ Повний через ~') + formatHoursMinutes(Math.max(0.03, need / cur));
+    // CHG_CURVE is for two strings: one battery sees half of the missing Ah and half of the current
+    const h = sys !== null ? sys : etaCharge(Math.max(0, need), cur, 0.5).h;
+    if (h < 0.1) return shortMode ? '⚡ дозаряд' : '⚡ Дозаряд (кінець заряду)';
+    return (shortMode ? '⚡ ~' : '⚡ Повний через ~') + formatHoursMinutes(h);
   }
   return shortMode ? `🔋 ${rem.toFixed(0)} Ah` : '⏱ Режим очікування';
 }
@@ -2312,21 +2316,10 @@ function renderVisualBatterySlot(session, title, poleText, subtitle, connectMode
 
 // ===== Remaining-time model (BMS + inverter settings + inverter live data) =====
 // Defaults = this inverter's current settings; replaced by live values once read.
-const ETA_DEFAULTS = { offSoc: 15, gridSoc: 20, offV: 25.0, gridV: 26.0, maxChgA: 30, cvMin: 60 };
-const etaState = { ema: null, t: 0, sign: 0 };
+const ETA_DEFAULTS = { offSoc: 15, gridSoc: 20, offV: 24.0, gridV: 25.0, maxChgA: 60 };
+const BUS_AVG_V = 26.3;      // average bus voltage over the whole measured discharge: Ah -> Wh
+const etaState = { ema: null, t: 0, sign: 0, h: null, hAt: 0, hDir: 0 };   // h: last system estimate, hours
 const ETA_HOME_W = 300;   // typical battery-side draw during an outage, W (owner's figure; measured average was ~175-220)
-
-// LiFePO4 resting voltage per cell vs SOC (typical curve), 24V bus = 8 cells
-const LFP_OCV = [[0, 2.90], [5, 3.10], [10, 3.18], [15, 3.21], [20, 3.24], [30, 3.26], [40, 3.28],
-                 [50, 3.29], [60, 3.30], [70, 3.31], [80, 3.32], [90, 3.33], [95, 3.34], [100, 3.36]];
-function socForCellOcv(v) {
-  if (v <= LFP_OCV[0][1]) return 0;
-  for (let i = 1; i < LFP_OCV.length; i++) {
-    const [s0, v0] = LFP_OCV[i - 1], [s1, v1] = LFP_OCV[i];
-    if (v <= v1) return s0 + (s1 - s0) * (v - v0) / (v1 - v0);
-  }
-  return 100;
-}
 
 // Bus internal resistance (cells + BMS + links), learned from current steps:
 // V = OCV + I·R  ⇒  R = ΔV/ΔI. Your log: 26.62 V @ −4 A → 25.78 V @ −65 A ⇒ ≈ 14 mΩ.
@@ -2346,22 +2339,55 @@ function etaLearnR(V, I) {
   if (V) rPrev = { V, I, t: now };
 }
 
-// SOC at which the LOADED bus voltage reaches the inverter's cut-off
-function socAtVoltageCut(cutV, Idis) {
-  const ocvBus = cutV + Math.abs(Idis) * busR;
-  return socForCellOcv(ocvBus / 8);
-}
-
 // The inverter has no link to the BMS: its "SOC" is just the loaded battery voltage on a straight line. From its own
 // records (12.11–29.12): 26.5 V = 100%, 26.0 = 85%, 25.5 = 71%, 24.6 = 45%. So its SOC limits are voltage limits too
 // (15% ≈ 23.6 V) and have nothing to do with the BMS percentage. The higher of the two voltages acts first.
 const invSocToV = soc => 26.5 - (100 - soc) / 28.9;
-const ETA_MIN_SOC = 5;    // BMS counters are not exact near empty: don't promise the last 5%
 function etaCutV(P, gridOn) {
   return gridOn ? Math.max(P.gridV, invSocToV(P.gridSoc)) : Math.max(P.offV, invSocToV(P.offSoc));
 }
-// BMS SOC (%) at which the inverter really stops at this current
-function etaFloorSoc(P, I, gridOn) { return Math.max(ETA_MIN_SOC, socAtVoltageCut(etaCutV(P, gridOn), I)); }
+
+// Measured on this system (two strings, 200 Ah): the discharge of 28–29.12.2026 from full to the 24.0 V cut-off gave
+// ~189 Ah, while the BMS counters were already at 0–7% with ~50 Ah left at midnight they called ~38. Below ~26.3 V the
+// voltage tells the charge better than the counters do. [rest voltage of the 24 V bus, Ah left until 24.0 V]
+const DIS_CURVE = [[24.05, 0], [24.3, 1], [24.66, 3], [25.08, 6], [25.41, 9], [25.55, 12], [25.65, 17], [25.73, 22],
+                   [25.88, 29], [26.01, 38], [26.13, 48], [26.26, 57], [26.4, 70]];
+// Charge current the batteries accept near full at 27.5 V: [Ah still missing, A]. Up to 66 Ah from seven charges of
+// 24–28.12 (they agree within a few A); above that worked out from the voltage left at 60 A.
+const CHG_CURVE = [[0, 2], [1, 11], [2, 18], [4, 24], [6, 30], [8, 35], [10, 39], [13, 44], [17, 48], [21, 50], [27, 51.5],
+                   [31, 53], [35, 56], [40, 59], [45, 60], [55, 62], [66, 64], [77, 73], [88, 83], [104, 94], [110, 104]];
+const ETA_SAFETY = 0.9;                                    // one measured discharge, room temperature: keep 10% back
+function lerpTable(tab, x, from = 0, to = 1) {
+  if (x <= tab[0][from]) return tab[0][to];
+  for (let i = 1; i < tab.length; i++) {
+    const a = tab[i - 1], b = tab[i];
+    if (x <= b[from]) return a[to] + (b[to] - a[to]) * (x - a[from]) / (b[from] - a[from]);
+  }
+  return tab[tab.length - 1][to];
+}
+// Ah that can still be taken before the inverter stops at cutV. drawA: expected current; I, V: what flows now.
+function etaUsableAh(strings, cutV, drawA, I, V) {
+  const nomAll = strings.reduce((a, x) => a + x.nom, 0), k = nomAll / 200;
+  let rem = strings.reduce((a, x) => a + x.remMin, 0);
+  if (I < -0.3 && V > 20) {                                // on battery: move from the counters to the voltage curve
+    const ocv = V - I * busR;
+    const w = Math.min(1, Math.max(0, (26.35 - ocv) / 0.15));
+    rem = w * lerpTable(DIS_CURVE, ocv) * k + (1 - w) * rem;
+  }
+  const floor = lerpTable(DIS_CURVE, cutV + Math.abs(drawA) * busR) * k;
+  return Math.max(0, rem - floor) * ETA_SAFETY;
+}
+// Hours to full from `need` missing Ah at no more than `limA`; also Ah put in during the first hour
+function etaCharge(need, limA, k) {
+  let h = 0, in1h = 0;
+  const step = 0.25;
+  for (let q = need; q > 0.01; q -= step) {
+    const dq = Math.min(step, q), dt = dq / Math.max(1, Math.min(limA, lerpTable(CHG_CURVE, (q - dq / 2) / k) * k));
+    if (h < 1) in1h += dq * Math.min(1, (1 - h) / dt);
+    h += dt;
+  }
+  return { h, in1h };
+}
 
 // Loads jump around (kettle, fridge compressor): average the bus current over ~3 min.
 // Reset on charge <-> discharge flip so the estimate reacts at once.
@@ -2388,7 +2414,6 @@ function etaParams() {
     if (n('bat_low_voltage_battery_protection_point')) p.offV = n('bat_low_voltage_battery_protection_point');
     if (n('bat_low_voltage_point_of_battery_in_mains_mode')) p.gridV = n('bat_low_voltage_point_of_battery_in_mains_mode');
     if (n('bat_maximum_charging_current')) p.maxChgA = n('bat_maximum_charging_current');
-    if (n('bat_constant_pressure_floating_charge_waiting_time') !== null) p.cvMin = n('bat_constant_pressure_floating_charge_waiting_time');
   }
   return p;
 }
@@ -2399,14 +2424,14 @@ function etaParams() {
    charge ends when the FULLER one is full and its BMS stops the string (remMax).
  I: bus current, A (+ charge / − discharge), V: bus voltage
 */
+function etaKeep(h, dir) { etaState.h = h; etaState.hAt = Date.now(); etaState.hDir = dir; }
 function computeSystemEta(strings, I, V) {
   const P = etaParams();
   const d = inv && inv.data;
   const gridOn = Boolean(d && d.gridV && d.gridV > 100);
   const Iavg = etaSmooth(I);
   const nomAll = strings.reduce((a, x) => a + x.nom, 0);
-  const remAll = strings.reduce((a, x) => a + x.remMin, 0);
-  const Vb = V || 25.6;
+  const Vb = BUS_AVG_V;
   const src = P.fromInverter ? 'з інвертора' : 'типові';
 
   if (!strings.length || nomAll <= 0) {
@@ -2416,10 +2441,10 @@ function computeSystemEta(strings, I, V) {
   // ---- Discharging ----
   if (Iavg < -0.3) {
     const cutV = etaCutV(P, gridOn);
-    const floor = etaFloorSoc(P, Iavg, gridOn);
-    const usable = strings.reduce((a, x) => a + Math.max(0, x.remMin - floor / 100 * x.nom), 0);
+    const usable = etaUsableAh(strings, cutV, Iavg, Iavg, V);
     const hrs = usable / Math.abs(Iavg);
-    const sub = `при ~${Math.round(Math.abs(Iavg) * Vb)} W (середнє за ~15 с) • до ~${Math.round(floor)}% заряду: відсічка ${cutV.toFixed(1)} V (${src})`;
+    etaKeep(hrs, -1);
+    const sub = `при ~${Math.round(Math.abs(Iavg) * (V || Vb))} W (середнє за ~15 с) • до відсічки ${cutV.toFixed(1)} V (${src}), ще ~${Math.round(usable)} Ah`;
     return {
       cls: 'discharging',
       label: gridOn ? '⏱ До переходу на мережу:' : '⏱ До відключення інвертора:',
@@ -2428,22 +2453,24 @@ function computeSystemEta(strings, I, V) {
     };
   }
 
-  // ---- Charging: CC up to ~95%, then C.V hold (current tapers), then float ----
+  // ---- Charging: constant current until 27.5 V, then the current falls along CHG_CURVE ----
   if (Iavg > 0.3) {
-    const needCC = strings.reduce((a, x) => a + Math.max(0, 0.95 * x.nom - x.remMax), 0);
-    const needAll = strings.reduce((a, x) => a + Math.max(0, x.nom - x.remMax), 0);
-    const tCC = needCC / Iavg;
-    const tail = needAll - needCC;
-    const tCV = Math.min(P.cvMin / 60, tail / Math.max(0.5, Iavg * 0.35));
+    const k = nomAll / 200;
+    let need = strings.reduce((a, x) => a + Math.max(0, x.nom - x.remMax), 0);
+    // Once the current falls at the voltage limit, it says how much is missing better than the counters do
     const limited = P.maxChgA && Iavg >= P.maxChgA * 0.9;
-    const sub = `~${Iavg.toFixed(1)} A${limited ? ` (ліміт інвертора ${P.maxChgA} A)` : ''}` +
-      (needCC > 0 ? ` • до 95% ~${formatHoursMinutes(tCC)} + витримка напруги` : (needAll <= 0 ? ' • струм спадає, інвертор тримає напругу' : ` • витримка напруги до ${P.cvMin} хв`));
+    const tapering = !limited && d && d.batV >= 27.4 && Iavg / k < 58;
+    if (tapering) need = lerpTable(CHG_CURVE, Iavg / k, 1, 0) * k;
+    const c = etaCharge(need, Iavg, k);
+    etaKeep(c.h, 1);
+    const pct = x => Math.min(100, Math.round(x / nomAll * 100));
+    const at = new Date(Date.now() + c.h * 3600000).toTimeString().slice(0, 5);
     return {
       cls: 'charging',
-      label: needCC > 0 ? '⚡ До повного заряду:' : '⚡ Дозаряд (витримка):',
-      // BMS counters already at/over nominal: only the inverter's voltage hold is left, its end is not predictable
-      value: needAll <= 0 ? `до ${P.cvMin} хв` : `~${formatHoursMinutes(Math.max(0.03, tCC + tCV))}`,
-      sub
+      label: tapering ? '⚡ Дозаряд, до повного:' : '⚡ До повного заряду:',
+      value: need < 0.3 ? 'майже повні' : `~${formatHoursMinutes(Math.max(0.03, c.h))}`,
+      sub: `~${Iavg.toFixed(0)} A${limited ? ` (ліміт інвертора ${P.maxChgA} A)` : tapering ? ', струм спадає' : ''}` +
+        ` • о ~${at}` + (c.h > 1.1 ? ` • за годину буде ~${pct(nomAll - need + c.in1h)}%` : '')
     };
   }
 
@@ -2456,19 +2483,17 @@ function computeSystemEta(strings, I, V) {
     const loadW = gridOn ? homeW : Math.max(d.loadW || 0, (d.loadVA || 0) * 0.7);
     // ETA_HOME_W is battery-side power (what the site showed during outages), so no inverter losses on top
     const drawW = gridOn ? loadW : loadW / 0.92 + 40;   // measured output load: add efficiency + ~40 W own consumption
-    const floorIdle = etaFloorSoc(P, drawW / Vb, false);
-    const usable = strings.reduce((a, x) => a + Math.max(0, x.remMin - floorIdle / 100 * x.nom), 0);
+    const usable = etaUsableAh(strings, etaCutV(P, false), drawW / Vb, Iavg, V);
     const hrs = (usable * Vb) / drawW;
     return {
       cls: '',
       label: gridOn ? '🔋 Якщо зникне мережа:' : '⏱ Час роботи:',
       value: `~${formatHoursMinutes(hrs)}`,
-      sub: (gridOn ? (learned ? `при середньому розряді ${homeW} W (за відключеннями тижня)` : `при типовому розряді ${homeW} W з батареї`) : `навантаження ~${Math.round(loadW)} W + втрати інвертора`) + ` • до ${Math.round(floorIdle)}% заряду`
+      sub: (gridOn ? (learned ? `при середньому розряді ${homeW} W (за відключеннями тижня)` : `при типовому розряді ${homeW} W з батареї`) : `навантаження ~${Math.round(loadW)} W + втрати інвертора`) + ` • до відсічки ${etaCutV(P, false).toFixed(1)} V`
     };
   }
-  const floor300 = etaFloorSoc(P, 300 / Vb, false);
-  const hrs300 = (Math.max(0, remAll - floor300 / 100 * nomAll) * Vb) / 300;
-  return { cls: '', label: '⏱ Резерв:', value: `~${formatHoursMinutes(hrs300)}`, sub: `оцінка при 300 W • до ${Math.round(floor300)}% заряду` };
+  const hrs300 = etaUsableAh(strings, etaCutV(P, false), 300 / Vb, Iavg, V) * Vb / 300;
+  return { cls: '', label: '⏱ Резерв:', value: `~${formatHoursMinutes(hrs300)}`, sub: `оцінка при 300 W • до відсічки ${etaCutV(P, false).toFixed(1)} V` };
 }
 
 // ---- Is string B (Humsienk pair) actually wired in parallel to the inverter bus? ----
@@ -2644,32 +2669,6 @@ function renderTopology(list) {
     }
   }
 
-  // Usable Remaining Ah & kWh on the 24V Bus
-  let remAhA = 0;
-  if (stringAComplete) {
-    remAhA = Math.min(getEffectiveRemAh(sandi.data), getEffectiveRemAh(sjy.data));
-  } else if (vSandi > 0) {
-    remAhA = getEffectiveRemAh(sandi.data);
-  } else if (vSjy > 0) {
-    remAhA = getEffectiveRemAh(sjy.data);
-  }
-
-  let remAhB = 0;
-  if (stringBUse) {
-    remAhB = Math.min(getEffectiveRemAh(hs1.data), getEffectiveRemAh(hs2.data));
-  }
-
-  // If remAh still zero but we have SOC, estimate from SOC × 100Ah per string
-  if (remAhA === 0 && (sandi || sjy)) {
-    const socA = sandi ? (sandi.data.soc || 0) : (sjy ? (sjy.data.soc || 0) : 0);
-    remAhA = socA; // soc% × 100Ah nominal / 100 ≈ socA Ah
-  }
-
-  const totalRemAh = remAhA + remAhB;
-  const totalNomAh = (vSandi || vSjy ? 100 : 0) + (stringBUse ? 100 : 0) || 100;
-  const totalKwh = totalRemAh > 0 ? (totalRemAh * 25.6 / 1000) : 2.56;
-  const cutSoc = Math.round(etaFloorSoc(etaParams(), Math.min(0, totalCurrent || 0), false));
-  const usableKwh = Math.max(0, (totalRemAh > 0 ? totalRemAh : 100) - cutSoc / 100 * totalNomAh) * 25.6 / 1000;
 
   // System-wide remaining time (see computeSystemEta)
   const etaStrings = [];
@@ -2689,6 +2688,10 @@ function renderTopology(list) {
   const eta = anyActive || etaStrings.length
     ? computeSystemEta(etaStrings, totalCurrent, busVoltNum)
     : { cls: '', label: '⏱ Час роботи при поточному навантаженні:', value: '—', sub: '' };
+  // Same estimate as the banner, in kWh; on the grid: for the typical home draw
+  const reserveP = etaParams(), reserveI = etaState.ema !== null ? etaState.ema : (totalCurrent || 0);
+  const usableKwh = etaStrings.length ? etaUsableAh(etaStrings, etaCutV(reserveP, false),
+    reserveI < -0.3 ? reserveI : ETA_HOME_W / BUS_AVG_V, reserveI, busVoltNum || 0) * BUS_AVG_V / 1000 : null;
   const sysEtaCls = eta.cls, sysEtaLabel = eta.label, sysEtaValue = eta.value, sysEtaSub = eta.sub;
 
   const hs = document.getElementById('header-sub');
@@ -2717,8 +2720,8 @@ function renderTopology(list) {
       ${renderInverterBlock(bmsBusV, `
       <div class="flow-item">
         <div class="bus-label">🔋 Запас</div>
-        <div class="bus-val">${usableKwh.toFixed(2)} кВт·год</div>
-        <div class="bus-sub">до відсічки ${cutSoc}%</div>
+        <div class="bus-val">${usableKwh !== null ? usableKwh.toFixed(2) : '—'} кВт·год</div>
+        <div class="bus-sub">до ${etaCutV(reserveP, false).toFixed(1)} V</div>
       </div>`)}
 
       <div class="inv-eta-banner ${sysEtaCls}">
@@ -3720,7 +3723,7 @@ async function hxFetchDay(day) {
   for (let page = 0; page < 8; page++) {
     let dat;
     try { dat = await invCall(`&action=queryDeviceDataOneDayPaging&date=${day}&page=${page}&pagesize=100` + invDevQuery()); }
-    catch (e) { if (page === 0 && /Немає даних|NO_RECORD/i.test(e.message || '')) return []; throw e; }
+    catch (e) { if (/Немає даних|NO_RECORD/i.test(e.message || '')) break; throw e; }
     const titles = ((dat && dat.title) || []).map(x => invKey(x.title));
     const list = (dat && dat.row) || [];
     if (!list.length) break;
@@ -3779,8 +3782,8 @@ function hxAnalyze() {
   const CAP = 15 * 60000;                                   // a longer hole = logger was offline, don't integrate over it
   // The inverter under-reads battery current. Checked against both BMS on 12.11: on charge it shows 30.8 A
   // where the BMS see 31.5–32.5 A (~4% low); on discharge it also rounds to 1.4 A steps, and a day's discharge
-  // came out ~15% below what the BMS counted. Outage energy, average draw and capacity are all scaled.
-  const K_DIS = 1.15, K_CHG = 1.04;
+  // reads ~11% low: over five full-to-full cycles (24–28.12) 284 Ah out took 314 Ah back in.
+  const K_DIS = 1.11, K_CHG = 1.04;
   const outages = [];
   let cur = null, chargedWh = 0;
   for (let i = 0; i < rows.length; i++) {
@@ -3790,7 +3793,7 @@ function hxAnalyze() {
       cur.wh += Math.abs(Math.min(0, prev[2])) * dtH * K_DIS;
       cur.ah += Math.abs(Math.min(0, prev[3])) * dtH * K_DIS;
     } else if (prev && prev[2] > 0 && !prev[1]) {
-      chargedWh += prev[2] * dtH;
+      chargedWh += prev[2] * dtH * K_CHG;
     }
     if (r[1] && !cur) {
       cur = { t0: r[0], t1: r[0], wh: 0, ah: 0, minV: r[4] || 99, peakW: 0,
@@ -3812,7 +3815,7 @@ function hxAnalyze() {
     let chg = 0;
     for (let i = 1; i < rows.length; i++) {
       const p = rows[i - 1];
-      if (p[0] >= from && p[2] > 0 && !p[1]) chg += p[2] * Math.min(rows[i][0] - p[0], CAP) / 3600000;
+      if (p[0] >= from && p[2] > 0 && !p[1]) chg += p[2] * K_CHG * Math.min(rows[i][0] - p[0], CAP) / 3600000;
     }
     return { n: list.length, hours, wh, ah, chg };
   };
@@ -3975,7 +3978,7 @@ function hxRenderOutages(a) {
   const tiles = `<div class="flow-bar hx-tiles">
     ${tile('Сьогодні', a.today.n ? hxDur(a.today.hours) : 'не було', a.today.n ? hxKwh(a.today.wh) : 'відключень')}
     ${tile(HX_DAYS + ' днів', a.week.n ? hxDur(a.week.hours) : 'не було', a.week.n ? hxKwh(a.week.wh) : 'відключень')}
-    ${tile('Середній розряд', a.avgW ? Math.round(a.avgW) + ' W' : '—', 'без світла • +15%')}
+    ${tile('Середній розряд', a.avgW ? Math.round(a.avgW) + ' W' : '—', 'без світла • +11%')}
   </div>`;
   const all = a.outages.slice().reverse();
   const shown = hxAllOut ? all : all.slice(0, 5);
@@ -3995,9 +3998,9 @@ function hxRenderBattery(a) {
   const d = a ? a.deepest : null;
   const offV = etaParams().offV;
   const cap = d
-    ? `<div class="hx-line hx-cap"><span>Перевірена ємність пари</span><b>${d.minV <= offV + 0.3 ? '≈' : 'не менше'} ${d.ah.toFixed(0)} Ah</b></div>
-       <div class="hx-dim">розряд ${hxDm(d.t0)} від повної до ${d.minV.toFixed(1)} V${d.n > 1 ? ` • ${d.n} відключення поспіль, підзаряд між ними враховано` : ''} • з поправкою на інвертор (+15%, звірено з BMS)</div>`
-    : `<div class="hx-line hx-cap"><span>Перевірена ємність пари</span><b>—</b></div>
+    ? `<div class="hx-line hx-cap"><span>Перевірена ємність</span><b>${d.minV <= offV + 0.3 ? '≈' : 'не менше'} ${d.ah.toFixed(0)} Ah</b></div>
+       <div class="hx-dim">розряд ${hxDm(d.t0)} від повної до ${d.minV.toFixed(1)} V${d.n > 1 ? ` • ${d.n} відключення поспіль, підзаряд між ними враховано` : ''} • з поправкою на інвертор (+11%, звірено за 5 циклами)</div>`
+    : `<div class="hx-line hx-cap"><span>Перевірена ємність</span><b>—</b></div>
        <div class="hx-dim">ще не було розряду від повної батареї</div>`;
   const keys = Object.keys(hxDiary).filter(k => (hxDiary[k] || []).length)
     .sort((x, y) => (x.startsWith('Sandisolar') ? 0 : 1) - (y.startsWith('Sandisolar') ? 0 : 1));
